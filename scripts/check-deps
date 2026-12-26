@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+pin() {
+  local value
+  value=$(sed -n "s/^ARG $1=\"\(v[^\"]*\)\"$/\1/p" Dockerfile)
+  [[ -n "$value" ]] || { echo "Missing Dockerfile pin: $1" >&2; exit 1; }
+  echo "$value"
+}
+
+compose=$(pin DOCKER_COMPOSE_VERSION)
+buildx=$(pin DOCKER_BUILDX_VERSION)
+
+check_release() {
+  local repo=$1 current=$2 release tag asset arch
+  release=$(gh api "repos/$repo/releases/latest")
+  tag=$(jq -er '.tag_name' <<<"$release")
+  printf '%-28s %-12s latest %s\n' "$repo" "$current" "$tag"
+  case "$repo" in
+    docker/compose) set -- x86_64 aarch64 ;;
+    docker/buildx) set -- amd64 arm64 ;;
+    *) return 0 ;;
+  esac
+  for arch; do
+    if [[ $repo == docker/compose ]]; then
+      asset="docker-compose-linux-$arch"
+    else
+      asset="buildx-$tag.linux-$arch"
+    fi
+    jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' <<<"$release" >/dev/null ||
+      { echo "Missing $repo $tag asset: $asset" >&2; exit 1; }
+  done
+}
+
+case ${1:-check} in
+  check)
+    check_release docker/compose "$compose"
+    check_release docker/buildx "$buildx"
+    actions=$(awk '/uses:/ {print $2}' .github/workflows/push.yml)
+    while IFS=@ read -r repo ref; do
+      check_release "$repo" "$ref"
+    done <<<"$actions"
+    ;;
+  test)
+    docker buildx bake --print | jq -e '.target.default.platforms | contains(["linux/amd64","linux/arm64"])' >/dev/null
+    docker build --pull --no-cache -t actions-runner:deps-test .
+    docker run --rm --network none --entrypoint sh actions-runner:deps-test -ec '
+      test "$(id -un)" = runner
+      docker compose version | grep -Fx "Docker Compose version $1"
+      docker buildx version | grep -F "github.com/docker/buildx $2 "
+      aws --version
+    ' sh "$compose" "$buildx"
+    ;;
+  *) echo "Usage: $0 [check|test]" >&2; exit 2 ;;
+esac
